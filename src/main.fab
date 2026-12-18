@@ -1,0 +1,198 @@
+# nox: switches the Mac between Day (light, no filters) and Night
+# (dark, color filters) on a schedule.
+# launchd starts it at the two times and at login; it works out which state
+# applies now, tells the Swift helper to match it, and exits.
+
+import from "norma:console" let console
+import from "norma:fs" let fs
+import from "norma:process" let process
+import from "./schedule" let schedule
+
+const string LABEL = "local.nox"
+
+@ json
+class Outcome {
+    mut int status
+    mut string stdout
+    mut string stderr
+}
+
+class Times {
+    mut string night
+    mut string day
+}
+
+fn home() → string {
+    return process.read_env("HOME") coalesce ""
+}
+
+fn support() → string {
+    return "§/Library/Application Support/nox"(home())
+}
+
+fn plist_path() → string {
+    return "§/Library/LaunchAgents/§.plist"(home(), LABEL)
+}
+
+fn run(list<string> args) → Outcome ⇥ string {
+    mut Outcome outcome ← Outcome { status ← -1, stdout ← "", stderr ← "" }
+    mut string failure ← ""
+    do {
+        outcome ← (process.capture(args) ↦ json) ↦ Outcome
+    }
+    catch err {
+        failure ← "§: §"(args[0], err)
+    }
+    if failure ≢ "" {
+        throw failure
+    }
+    return outcome
+}
+
+# The saved times, or Night at 19:00 and Day at 07:00.
+fn load_times() → Times {
+    mut Times times ← Times { night ← "19:00", day ← "07:00" }
+    let string saved ← fs.read_file<string>("§/times"(support())) ⊥ ""
+    let list<string> lines ← saved.split("\n")
+    if lines.length() ≽ 2 {
+        times.night ← lines[0]
+        times.day ← lines[1]
+    }
+    return times
+}
+
+fn plist(Times times) → string ⇥ string {
+    let int night ← schedule.minutes(times.night)
+    let int day ← schedule.minutes(times.day)
+    # One entry per line. «…» strings keep their double quotes as they are.
+    mut string xml ← «<?xml version="1.0" encoding="UTF-8"?>»
+    xml ← xml + «<plist version="1.0"><dict>»
+    xml ← xml + "<key>Label</key><string>§</string>"(LABEL)
+    xml ← xml + "<key>ProgramArguments</key><array><string>§/bin/nox</string><string>apply</string></array>"(support())
+    xml ← xml + "<key>RunAtLoad</key><true/>"
+    xml ← xml + "<key>StartCalendarInterval</key><array>"
+    xml ← xml + "<dict><key>Hour</key><integer>§</integer><key>Minute</key><integer>§</integer></dict>"(night / 60, night % 60)
+    xml ← xml + "<dict><key>Hour</key><integer>§</integer><key>Minute</key><integer>§</integer></dict>"(day / 60, day % 60)
+    xml ← xml + "</array>"
+    xml ← xml + "<key>StandardOutPath</key><string>§/Library/Logs/nox.log</string>"(home())
+    xml ← xml + "<key>StandardErrorPath</key><string>§/Library/Logs/nox.log</string>"(home())
+    xml ← xml + "</dict></plist>"
+    return xml
+}
+
+fn night_now() → bool ⇥ string {
+    let Times times ← load_times()
+    # Faber's clock is UTC; `date` gives the local time.
+    let Outcome date ← run(["/bin/date", "+%H:%M"])
+    return schedule.is_night(schedule.minutes(date.stdout), schedule.minutes(times.night), schedule.minutes(times.day))
+}
+
+# Switching appearance and filters needs private macOS functions, which Faber can't call,
+# so a small Swift program does it (helper/nox-helper.swift).
+fn apply_now() → string ⇥ string {
+    let string mode ← when night_now() then "night" else "day"
+    let Outcome outcome ← run(["§/bin/nox-helper"(support()), mode])
+    if outcome.status ≢ 0 {
+        throw "could not switch to §: §"(mode, outcome.stderr.trim())
+    }
+    return "switched to §"(mode)
+}
+
+fn domain() → string ⇥ string {
+    let Outcome id ← run(["/usr/bin/id", "-u"])
+    return "gui/§"(id.stdout.trim())
+}
+
+# Writes the launchd job and (re)loads it, which also applies the state now.
+fn install() → string ⇥ string {
+    let Times times ← load_times()
+    let string xml ← plist(times)
+    mut string failure ← ""
+    do {
+        fs.write_file(plist_path(), xml)
+    }
+    catch err {
+        failure ← "§"(err)
+    }
+    if failure ≢ "" {
+        throw failure
+    }
+    let string target ← domain()
+    # Fails when nothing is loaded yet, which is fine.
+    let Outcome ? ← run(["/bin/launchctl", "bootout", "§/§"(target, LABEL)])
+    let Outcome loaded ← run(["/bin/launchctl", "bootstrap", target, plist_path()])
+    if loaded.status ≢ 0 {
+        throw "launchctl: §"(loaded.stderr.trim())
+    }
+    return "scheduled: night at §, day at §"(times.night, times.day)
+}
+
+# Saves the times, and reschedules if the schedule is already installed.
+fn save_times(string night, string day) → string ⇥ string {
+    if schedule.minutes(night) ≡ schedule.minutes(day) {
+        throw "the two times must differ"
+    }
+    mut string failure ← ""
+    do {
+        fs.write_file("§/times"(support()), "§\n§\n"(night, day))
+    }
+    catch err {
+        failure ← "§ (run scripts/install.sh first)"(err)
+    }
+    if failure ≢ "" {
+        throw failure
+    }
+    if fs.exists(plist_path()) {
+        return install()
+    }
+    return "saved: night at §, day at § (not scheduled yet)"(night, day)
+}
+
+fn uninstall() → string ⇥ string {
+    let Outcome ? ← run(["/bin/launchctl", "bootout", "§/§"(domain(), LABEL)])
+    let Outcome ? ← run(["/bin/rm", "-f", plist_path()])
+    return "schedule removed"
+}
+
+fn command(list<string> args) → string ⇥ string {
+    let string verb ← args.get(0) coalesce "status"
+    if verb ≡ "apply" {
+        return apply_now()
+    }
+    if verb ≡ "install" {
+        return install()
+    }
+    if verb ≡ "uninstall" {
+        return uninstall()
+    }
+    if verb ≡ "set" and args.length() ≡ 3 {
+        return save_times(args[1], args[2])
+    }
+    # For the menu bar app: the night and day times on one line.
+    if verb ≡ "times" {
+        let Times times ← load_times()
+        return "§ §"(times.night, times.day)
+    }
+    if verb ≡ "status" {
+        let Times times ← load_times()
+        let string mode ← when night_now() then "night" else "day"
+        return "night at §, day at §; it should be § now"(times.night, times.day, mode)
+    }
+    throw "usage: nox status | times | set <night HH:MM> <day HH:MM> | apply | install | uninstall"
+}
+
+main args args {
+    mut string message ← ""
+    mut bool failed ← false
+    do {
+        message ← command(args)
+    }
+    catch err {
+        message ← err
+        failed ← true
+    }
+    console.print(message) ⊥ pass
+    if failed {
+        process.exit_process(1)
+    }
+}

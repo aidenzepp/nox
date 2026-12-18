@@ -1,0 +1,47 @@
+# The rules: when it is night, and how times are written.
+
+# "19:05" → minutes after midnight. Throws on anything that isn't a 24-hour time.
+@ public
+fn minutes(string clock) → int ⇥ string {
+    let list<string> parts ← clock.trim().split(":")
+    if parts.length() ≢ 2 {
+        throw "not a time: §"(clock)
+    }
+    let int hour ← parts[0] ↦ int ⊥ -1
+    let int minute ← parts[1] ↦ int ⊥ -1
+    if hour ≺ 0 or hour ≻ 23 or minute ≺ 0 or minute ≻ 59 {
+        throw "not a time: §"(clock)
+    }
+    return hour * 60 + minute
+}
+
+# Night runs from `night` up to `day`, which may be the next morning.
+@ public
+fn is_night(int now, int night, int day) → bool {
+    if night ≺ day {
+        return now ≽ night and now ≺ day
+    }
+    return now ≽ night or now ≺ day
+}
+
++++ faber test
+test "evening to morning wraps past midnight" {
+    let int on ← minutes("19:00") ⊥ 0
+    let int off ← minutes("07:00") ⊥ 0
+    assert is_night(on, on, off)
+    assert is_night(0, on, off)
+    assert is_night(off - 1, on, off)
+    assert ¬ is_night(off, on, off)
+    assert ¬ is_night(on - 1, on, off)
+}
+
+test "daytime window" {
+    assert is_night(600, 420, 1140)
+    assert ¬ is_night(1200, 420, 1140)
+}
+
+test "bad times are rejected" {
+    assert minutes("24:00") ⊥ -1 ≡ -1
+    assert minutes("7pm") ⊥ -1 ≡ -1
+    assert minutes("07:30") ⊥ -1 ≡ 450
+}
